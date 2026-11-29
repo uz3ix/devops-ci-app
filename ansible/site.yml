@@ -1,0 +1,11 @@
+---
+- name: Deploy PR11 on the existing DevOps VM
+  hosts: vm
+  become: true
+
+  roles:
+    - base
+    - ssh
+    - role: app
+      tags: [app]
+    - nginx
