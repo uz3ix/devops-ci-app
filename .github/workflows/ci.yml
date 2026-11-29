@@ -115,3 +115,64 @@ jobs:
         run: |
           docker push "${IMAGE_NAME}:${GITHUB_SHA}"
           docker push "${IMAGE_NAME}:latest"
+
+  deploy:
+    needs: image
+    if: >-
+      needs.image.result == 'success' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'uz3ix/devops-ci-app'
+    runs-on: [self-hosted, devops-vm]
+    permissions:
+      contents: read
+    concurrency:
+      group: deploy-devops-vm
+      cancel-in-progress: false
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Deploy with Ansible
+        working-directory: ansible
+        run: ansible-playbook site.yml --tags app -e ansible_become=false -e "app_tag=$GITHUB_SHA"
+
+      - name: Check through Nginx
+        run: |
+          set -euo pipefail
+
+          check_dir=$(mktemp -d /tmp/pr11-http.XXXXXX)
+          ssh_socket="$check_dir/ssh.sock"
+          http_socket="$check_dir/nginx.sock"
+          cleanup() {
+            if [ -S "$ssh_socket" ]; then
+              ssh -S "$ssh_socket" -O exit devops >/dev/null 2>&1 || true
+            fi
+            rm -f -- "$http_socket"
+            rm -f -- "$ssh_socket"
+            rm -f -- "$check_dir/health.json"
+            rmdir -- "$check_dir"
+          }
+          trap cleanup EXIT
+
+          ssh -M -S "$ssh_socket" -fN \
+            -o BatchMode=yes -o ConnectTimeout=10 \
+            -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes \
+            -L "$http_socket:127.0.0.1:80" devops
+          check_http() {
+            curl --fail --silent --show-error --max-time 10 \
+              --unix-socket "$http_socket" --noproxy '*' "$1"
+          }
+
+          check_http http://pr11.devops.local/health | tee "$check_dir/health.json"
+          python3 -c 'import json, sys; data = json.load(open(sys.argv[1])); sys.exit(0 if data.get("status") == "ok" else "Unexpected Nginx health response")' "$check_dir/health.json"
+          check_http http://pr11.devops.local/
+          actual_image=$(ssh -S "$ssh_socket" -o BatchMode=yes devops "docker inspect --format '{{.Config.Image}}' devops-ci-app")
+          printf 'GitHub SHA: %s\nVM image: %s\n' "$GITHUB_SHA" "$actual_image"
+          test "$actual_image" = "ghcr.io/uz3ix/devops-ci-app:$GITHUB_SHA"
